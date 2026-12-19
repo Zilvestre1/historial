@@ -1,0 +1,170 @@
+"""Guarda momios.json con los momios de Pinnacle (y Caliente si la API lo trae).
+No envía correos ni toca enviados.json. Uso:
+    ODDS_API_KEY=... python momios.py                        # NFL y NBA
+    ODDS_API_KEY=... python momios.py nfl nba nhl premier    # ligas elegidas
+    ODDS_API_KEY=... python momios.py nfl --ver              # muestra qué guardaría, sin escribir
+"""
+import datetime as dt, json, os, sys
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+API = "https://api.the-odds-api.com/v4"
+SPORTS = {
+    "nfl": "americanfootball_nfl", "nba": "basketball_nba", "nhl": "icehockey_nhl",
+    "mlb": "baseball_mlb", "premier": "soccer_epl", "ligamx": "soccer_mexico_ligamx",
+}
+OUT = "momios.json"
+TZ_MX = dt.timezone(dt.timedelta(hours=-6))
+
+
+def sesion():
+    """Sesión con reintentos para errores temporales (límite de peticiones y fallas del servidor)."""
+    s = requests.Session()
+    reintentos = Retry(total=2, backoff_factor=2, status_forcelist=[429, 500, 502, 503, 504],
+                       allowed_methods=["GET"])
+    s.mount("https://", HTTPAdapter(max_retries=reintentos))
+    return s
+
+
+def precio_valido(x):
+    """Un momio decimal válido es un número mayor a 1."""
+    try:
+        return float(x) > 1
+    except (TypeError, ValueError):
+        return False
+
+
+def extract(ev, deporte):
+    """Filas de ganador (h2h) de Pinnacle y Caliente para un evento, en decimal."""
+    rows = []
+    home, away = ev.get("home_team", ""), ev.get("away_team", "")
+    try:
+        hora = dt.datetime.fromisoformat(ev["commence_time"].replace("Z", "+00:00")) \
+            .astimezone(TZ_MX).strftime("%H:%M")
+    except (KeyError, ValueError):
+        return rows
+    for bk in ev.get("bookmakers", []):
+        key = str(bk.get("key", "")).lower()
+        if key != "pinnacle" and "caliente" not in key:
+            continue
+        for mk in bk.get("markets", []):
+            if mk.get("key") != "h2h":
+                continue
+            pr = {o.get("name"): o.get("price") for o in mk.get("outcomes", [])}
+            v, l, e = pr.get(away), pr.get(home), pr.get("Draw")
+            if precio_valido(v) and precio_valido(l):
+                rows.append({"deporte": deporte, "inicio": ev["commence_time"],
+                             "liga": ev.get("sport_title", ""), "partido": f"{away} @ {home}",
+                             "casa": "Caliente" if "caliente" in key else "Pinnacle",
+                             "visitante": float(v), "local": float(l),
+                             "empate": float(e) if precio_valido(e) else "-", "hora": hora})
+    return rows
+
+
+def futuro(ev, ahora):
+    """True si el evento todavía no ha empezado."""
+    try:
+        return dt.datetime.fromisoformat(ev["commence_time"].replace("Z", "+00:00")) > ahora
+    except (KeyError, ValueError):
+        return False
+
+
+def leer_anterior():
+    """Filas de la corrida anterior, para conservar las ligas que hoy fallen."""
+    try:
+        with open(OUT, encoding="utf-8") as f:
+            return json.load(f).get("lineas", [])
+    except (OSError, ValueError):
+        return []
+
+
+def quitar_duplicados(filas):
+    vistos, salida = set(), []
+    for f in filas:
+        k = (f["partido"], f["casa"], f["hora"])
+        if k not in vistos:
+            vistos.add(k)
+            salida.append(f)
+    return salida
+
+
+def consulta(s, sp, key):
+    """Una consulta a la API. Devuelve (datos o None, créditos usados, créditos restantes)."""
+    try:
+        r = s.get(f"{API}/sports/{sp}/odds", timeout=30,
+                  params={"apiKey": key, "regions": "eu,us", "markets": "h2h",
+                          "bookmakers": "pinnacle,caliente", "oddsFormat": "decimal"})
+    except requests.RequestException as ex:
+        print(f"{sp}: error de red ({ex.__class__.__name__}), se omite")
+        return None, "?", None
+    usados = r.headers.get("x-requests-used", "?")
+    restantes = r.headers.get("x-requests-remaining")
+    if r.status_code != 200:
+        print(f"{sp}: error {r.status_code}, se omite")
+        return None, usados, restantes
+    try:
+        return r.json(), usados, restantes
+    except ValueError:
+        print(f"{sp}: respuesta no válida (no es JSON), se omite")
+        return None, usados, restantes
+
+
+def main(argv):
+    ver = "--ver" in argv
+    argv = [x for x in argv if x != "--ver"]
+    key = os.environ.get("ODDS_API_KEY")
+    if not key:
+        sys.exit("Falta ODDS_API_KEY")
+    desconocidas = [x for x in argv if x not in SPORTS]
+    if desconocidas:
+        print(f"Ligas no reconocidas (se ignoran): {', '.join(desconocidas)}. Válidas: {', '.join(SPORTS)}")
+    elegidas = [SPORTS[x] for x in argv if x in SPORTS] or [SPORTS["nfl"], SPORTS["nba"]]
+
+    ahora = dt.datetime.now(dt.timezone.utc)
+    anteriores = leer_anterior()
+    nuevas_por_liga, restantes = {}, None
+    s = sesion()
+    for sp in elegidas:
+        datos, usados, rest = consulta(s, sp, key)
+        if rest is not None:
+            restantes = rest
+        if datos is None:
+            continue
+        print(f"{sp}: créditos usados en esta consulta {usados}")
+        filas = []
+        for ev in datos if isinstance(datos, list) else []:
+            if isinstance(ev, dict) and futuro(ev, ahora):
+                filas += extract(ev, sp)
+        nuevas_por_liga[sp] = filas
+
+    if not nuevas_por_liga:
+        print("Ninguna liga respondió. momios.json no se modificó.")
+        sys.exit(1)
+
+    # Ligas que respondieron: se reemplazan. Ligas que fallaron: se conservan sus filas anteriores.
+    ligas_ok = set(nuevas_por_liga)
+    conservadas = [f for f in anteriores if f.get("deporte") not in ligas_ok
+                   and futuro({"commence_time": f.get("inicio", "")}, ahora)]
+    todas = []
+    for filas in nuevas_por_liga.values():
+        todas += filas
+    todas = quitar_duplicados(todas + conservadas)
+
+    if ver:
+        for f in todas:
+            print(f"{f['hora']}  {f['liga']}  {f['partido']}  {f['casa']}: {f['visitante']} / {f['local']}")
+        print(f"[--ver] {len(todas)} líneas. No se escribió momios.json.")
+        return
+
+    tmp = OUT + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"actualizado": ahora.isoformat(), "lineas": todas}, fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, OUT)
+    print(f"{len(todas)} líneas guardadas en {OUT}")
+    if restantes is not None:
+        print(f"Créditos restantes del mes: {restantes}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
